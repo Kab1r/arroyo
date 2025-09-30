@@ -207,3 +207,33 @@ async fn test_imports() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn test_recursive_schema_handles_cycles() {
+    // Test that recursive schemas like the Value type don't cause stack overflow
+    let bytes = schema_file_to_descriptor(
+        include_str!("protos/recursive_value.proto"),
+        &HashMap::default(),
+    )
+    .await
+    .unwrap();
+
+    let pool = DescriptorPool::decode(bytes.as_ref()).unwrap();
+    let message = pool.get_message_by_name("test.TestMessage").unwrap();
+
+    // This should not stack overflow
+    let arrow_schema = protobuf_to_arrow(&message).unwrap();
+
+    assert_eq!(arrow_schema.fields().len(), 2);
+    assert_field(&arrow_schema, "name", DataType::Utf8, true);
+
+    // The recursive value field should be converted to JSON to avoid cycles
+    let value_field = arrow_schema.field_with_name("value").unwrap();
+    assert_eq!(value_field.name(), "value");
+    assert_eq!(value_field.data_type(), &DataType::Utf8);
+    assert_eq!(
+        ArroyoExtensionType::from_map(value_field.metadata()),
+        Some(ArroyoExtensionType::JSON)
+    );
+}
+

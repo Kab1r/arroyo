@@ -1,0 +1,34 @@
+syntax = "proto3";
+package test;
+
+import "google/protobuf/timestamp.proto";
+
+message RecursiveValue {
+  oneof kind {
+    bytes raw_bytes = 1;
+    google.protobuf.Timestamp timestamp = 2;
+    int64 integer = 4;
+    double float = 5;
+    bool boolean = 6;
+    ValueMap map = 7;
+    ValueArray array = 8;
+    ValueNull null = 9;
+  }
+}
+
+message ValueMap {
+  map<string, RecursiveValue> fields = 1;
+}
+
+message ValueArray {
+  repeated RecursiveValue items = 1;
+}
+
+enum ValueNull {
+  NULL_VALUE = 0;
+}
+
+message TestMessage {
+  RecursiveValue value = 1;
+  string name = 2;
+}
