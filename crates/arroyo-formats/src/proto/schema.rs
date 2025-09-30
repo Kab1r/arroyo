@@ -3,19 +3,69 @@ use arrow_schema::{DataType, Field, Schema};
 use arroyo_types::ArroyoExtensionType;
 use prost_reflect::{Cardinality, DescriptorPool, FieldDescriptor, Kind, MessageDescriptor};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env::temp_dir;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
 
+/// Visitor struct to prevent infinite recursion when processing protobuf schemas
+#[derive(Debug)]
+struct ProtoSchemaVisitor {
+    visited: HashSet<String>,
+    depth: usize,
+    max_depth: usize,
+}
+
+impl ProtoSchemaVisitor {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            depth: 0,
+            max_depth: 10, // Conservative default to prevent deep recursion
+        }
+    }
+
+    fn with_max_depth(max_depth: usize) -> Self {
+        Self {
+            visited: HashSet::new(),
+            depth: 0,
+            max_depth,
+        }
+    }
+
+    fn enter_message(&mut self, message_name: &str) -> bool {
+        if self.depth >= self.max_depth || self.visited.contains(message_name) {
+            false // Cycle detected or too deep
+        } else {
+            self.visited.insert(message_name.to_string());
+            self.depth += 1;
+            true
+        }
+    }
+
+    fn exit_message(&mut self, message_name: &str) {
+        self.visited.remove(message_name);
+        self.depth -= 1;
+    }
+}
+
 fn protobuf_to_arrow_datatype(
     field: &FieldDescriptor,
     in_list: bool,
 ) -> (DataType, Option<ArroyoExtensionType>) {
+    let mut visitor = ProtoSchemaVisitor::new();
+    protobuf_to_arrow_datatype_with_visitor(field, &mut visitor, in_list)
+}
+
+fn protobuf_to_arrow_datatype_with_visitor(
+    field: &FieldDescriptor,
+    visitor: &mut ProtoSchemaVisitor,
+    in_list: bool,
+) -> (DataType, Option<ArroyoExtensionType>) {
     if field.is_list() && !in_list {
-        let (dt, ext) = protobuf_to_arrow_datatype(field, true);
+        let (dt, ext) = protobuf_to_arrow_datatype_with_visitor(field, visitor, true);
         return (
             DataType::List(Arc::new(ArroyoExtensionType::add_metadata(
                 ext,
@@ -39,7 +89,30 @@ fn protobuf_to_arrow_datatype(
                     // we don't currently support maps so treat maps as raw json
                     return (DataType::Utf8, Some(ArroyoExtensionType::JSON));
                 } else {
-                    DataType::Struct(fields_for_message(&message).into())
+                    let message_name = message.full_name();
+
+                    // Check if this message type references itself recursively
+                    if message_has_recursive_reference(&message) {
+                        // This message type can potentially cause infinite recursion
+                        warn!(
+                            "Protobuf message '{}' contains recursive references, converting to JSON to prevent stack overflow",
+                            message_name
+                        );
+                        return (DataType::Utf8, Some(ArroyoExtensionType::JSON));
+                    }
+
+                    if visitor.enter_message(&message_name) {
+                        let fields = fields_for_message_with_visitor(&message, visitor);
+                        visitor.exit_message(&message_name);
+                        DataType::Struct(fields.into())
+                    } else {
+                        // Cycle detected or too deep - fall back to JSON
+                        warn!(
+                            "Protobuf schema cycle or excessive depth detected for message '{}', falling back to JSON representation",
+                            message_name
+                        );
+                        return (DataType::Utf8, Some(ArroyoExtensionType::JSON));
+                    }
                 }
             }
             Kind::Enum(_) => DataType::Utf8,
@@ -48,11 +121,68 @@ fn protobuf_to_arrow_datatype(
     )
 }
 
+/// Check if a message contains any recursive references that could cause infinite loops
+fn message_has_recursive_reference(message: &MessageDescriptor) -> bool {
+    let message_name = message.full_name().to_string();
+    let mut visited = HashSet::new();
+    check_message_references(message, &message_name, &mut visited, 0, 3) // Max depth of 3 for initial scan
+}
+
+/// Recursively check if a message references the target message
+fn check_message_references(
+    message: &MessageDescriptor,
+    target_name: &str,
+    visited: &mut HashSet<String>,
+    depth: usize,
+    max_depth: usize,
+) -> bool {
+    if depth > max_depth {
+        return false; // Stop deep scanning to avoid performance issues
+    }
+
+    let current_name = message.full_name().to_string();
+    if visited.contains(&current_name) {
+        return false; // Already processed this message
+    }
+    visited.insert(current_name.clone());
+
+    for field in message.fields() {
+        if let Kind::Message(field_message) = field.kind() {
+            if field.is_map() {
+                continue; // Maps are handled as JSON anyway
+            }
+
+            let field_message_name = field_message.full_name().to_string();
+
+            // Direct reference to target message
+            if &field_message_name == target_name {
+                return true;
+            }
+
+            // Recursive check for indirect references
+            if check_message_references(&field_message, target_name, visited, depth + 1, max_depth) {
+                return true;
+            }
+        }
+    }
+
+    visited.remove(&current_name); // Allow revisiting in different paths
+    false
+}
+
 fn fields_for_message(message: &MessageDescriptor) -> Vec<Arc<Field>> {
+    let mut visitor = ProtoSchemaVisitor::new();
+    fields_for_message_with_visitor(message, &mut visitor)
+}
+
+fn fields_for_message_with_visitor(
+    message: &MessageDescriptor,
+    visitor: &mut ProtoSchemaVisitor,
+) -> Vec<Arc<Field>> {
     message
         .fields()
         .map(|f| {
-            let (t, ext) = protobuf_to_arrow_datatype(&f, false);
+            let (t, ext) = protobuf_to_arrow_datatype_with_visitor(&f, visitor, false);
             Arc::new(ArroyoExtensionType::add_metadata(
                 ext,
                 Field::new(f.name(), t, is_nullable(&f)),
